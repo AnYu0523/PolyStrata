@@ -2210,6 +2210,8 @@ void usage() {
                  "  --basinkv-cap N        BasinKV max cold blocks admitted per KV head per step, 1..64 (default 8)\n"
                  "  --basinkv-index M      BasinKV GPU block index: quest (INT8 shrunk-box, default) or sphere (INT4 WHT)\n"
                  "  --basinkv-kv-quant Q   BasinKV host KV storage format: int8 (default) or wht_int4\n"
+                 "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
+                 "                         sphere index (keeps the indexer resident; no CUDA graph, no row-card cache)\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
@@ -2444,6 +2446,7 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
         else if (a == "--basinkv-index") o.basinkv_index = val();
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
+        else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
         else if (a == "--basinkv-alpha") {
             const char* raw = val();
             char* end = nullptr;

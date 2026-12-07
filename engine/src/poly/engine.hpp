@@ -134,6 +134,8 @@ struct Options {
     bool ple_direct = false;      ///< --ple-direct (opt-in, not Metal): a qwen4exp PLE n-gram table read row by row from
                                   ///< disk through the Direct row reader (the Flash Next engine's own); by default the
                                   ///< table is mapped on host, as before
+    bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
+                                  ///< (--basinkv-qsa); keeps the learned indexer resident and scores every block with it
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16

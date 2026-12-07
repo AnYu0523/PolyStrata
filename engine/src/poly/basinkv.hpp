@@ -118,6 +118,14 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept;
 /// True for head dimensions supported by SphereIndex INT4 / WHT-INT4 ({64, 128, 192, 256, 320, 512}).
 bool basinkv_wht_dim_supported(int32_t head_dim) noexcept;
 
+/// Reduce a `[n_qsa_blocks]` per-indexer-block score plane (the model's own QSA indexer output: one scalar
+/// per `idx_block` tokens, already summed over its query heads) onto this pool's `ratio * idx_block` blocks:
+/// `out[h, b] = max(qsa[b*ratio .. b*ratio+ratio))` for every KV head `h`.
+/// `ratio` = pool block_size / model idx_block (e.g. 16 / 4 = 4). CUDA/HIP only.
+void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
+                               int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
+                               int32_t n_kv, void* stream = nullptr);
+
 /// Deterministic SplitMix64 +/-1.0f WHT sign vector generator.
 void basinkv_generate_wht_signs(int32_t head_dim, uint64_t seed, std::vector<float>& out);
 
@@ -125,9 +133,7 @@ void basinkv_generate_wht_signs(int32_t head_dim, uint64_t seed, std::vector<flo
 BasinIndexMode basinkv_parse_index_mode(const std::string& name);
 
 /// Parse host quant mode string ("int8" or "wht_int4"); throws std::invalid_argument on unknown value.
-BasinHostQuant basinkv_parse_host_quant(const std::string& name);
-
-const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
+BasinHostQuant basinkv_parse_host_quant(const std::string& name);const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 
 /// True when this build includes the GPU implementation (CUDA or HIP; false on Metal).
@@ -215,6 +221,13 @@ public:
     /// Eager asynchronous lookahead on background stream from FP32 query `[H_q, D]`.
     void submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
                               int32_t cap_override = -1);
+
+    /// Asynchronous lookahead driven by an externally computed `[H_kv, max_blocks]` score plane
+    /// (device memory, e.g. the model's own QSA indexer reduced onto this pool's block size).
+    /// The scores must be ready on `main_stream`; the select + prefetch run on the background stream
+    /// exactly as in submit_lookahead_f32(), so the Quest/Sphere index is not consulted at all.
+    void submit_select_from_scores(int32_t layer, const float* scores_dev, void* main_stream = nullptr,
+                                   int32_t cap_override = -1);
 
     /// CUDA-graph-capturable single-token decode append (requires `is_using_uva()`).
     /// If `d_pos_ptr != nullptr`, reads logical position from `*d_pos_ptr`; otherwise reads `*d_seq_len`.

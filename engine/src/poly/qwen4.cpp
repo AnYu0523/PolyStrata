@@ -513,7 +513,7 @@ void Qwen4::load_layer(int il) {
         B.k_norm = f32("attn_k_norm.weight", head_dim_);
         B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
         const int passes = (loop_on() && il >= loop_core_start_ && il < loop_core_end_) ? loop_n_pass_ : 1;
-        if (B.idx_block > 0 && !basinkv_on()) {
+        if (B.idx_block > 0 && (!basinkv_on() || basinkv_qsa_on())) {
             B.idx_q_proj = mat("indexer.q_proj.weight", n_embd_, (int64_t) idx_heads_ * idx_dim_);
             B.idx_k_proj = mat("indexer.k_proj.weight", n_embd_, idx_dim_);
             B.idx_q_norm = f32("indexer.q_norm.weight", idx_dim_);
@@ -918,6 +918,15 @@ void Qwen4::alloc_caches() {
             st += s_n;
         } else if (basinkv_on()) {
             S.basin_layer = basin_idx++;
+            // --basinkv-qsa: the pool that holds one indexer key per idx_block row lives outside BasinKV, so the
+            // caches above (which this branch skips) must still be reserved here, across the whole context.
+            if (basinkv_qsa_on() && B.idx_block > 0) {
+                S.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
+                                                    "QSA indexer raw ring (BasinKV)");
+                const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
+                S.idx_pool = (float*) seq_alloc(qsa_blocks * (size_t) idx_dim_ * sizeof(float),
+                                                "QSA indexer pool (BasinKV)");
+            }
         } else {
             if (codes) {
                 S.k_codes = codes;
@@ -1024,11 +1033,29 @@ void Qwen4::alloc_caches() {
         basin_stage_v_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage V");
     }
 
+    // --basinkv-qsa: the model's own QSA indexer stays resident and scores every block; these are its working
+    // planes (one QSA score per index block, then the reduction onto BasinKV's 16-token blocks per KV head).
+    // The reduced plane is laid out exactly as the selector reads it - [n_kv, max_blocks] with M = the pool's
+    // block count as the row stride - so topk_evict_rebind_kernel never has to know the index block size.
+    if (basinkv_qsa_on() && basinkv_ && idx_dim_ > 0) {
+        int qsa_ratio = 4;
+        for (int32_t r : compress_ratios_) {
+            if (r > 0) { qsa_ratio = (int) r; break; }
+        }
+        const int nb4 = (int) ((opt_.max_context + qsa_ratio - 1) / qsa_ratio);
+        basin_bscore_blocks_ = basinkv_->config().max_blocks();
+        basin_qsa_buf_ = (float*) dmalloc((size_t) nb4 * sizeof(float), "BasinKV QSA block scores");
+        basin_bscore_ = (float*) dmalloc((size_t) basin_bscore_blocks_ * (size_t) n_kv_ * sizeof(float),
+                                         "BasinKV QSA reduced block scores");
+        std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: indexer resident (%d blocks x %d dim, ratio %d)\n",
+                     nb4, idx_dim_, std::max(1, 16 / std::max(1, qsa_ratio)));
+    }
+
     // Ensure score_ holds both dense attention scores and QSA split-K partial buffers (<= 16 rows).
     const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
-    const size_t qsa_chunks = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
+    const size_t qsa_chunks = (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
     const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
-    const size_t qsa_score_min = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
+    const size_t qsa_score_min = (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
@@ -1201,9 +1228,9 @@ void Qwen4::assign_scratch() {
         n * (size_t) v_heads_,                 // beta_
         n * (size_t) d_inner_                  // gated_
     };
-    const size_t idx_q_sz = (idx_dim_ > 0 && !basinkv_on()) ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
-    const size_t idx_k_sz = (idx_dim_ > 0 && !basinkv_on()) ? n * (size_t) idx_dim_ : 0;
-    const size_t sel_sz = (qsa_sel_cap_ > 0 && !basinkv_on()) ? n * (size_t) qsa_sel_cap_ : 0;
+    const size_t idx_q_sz = (idx_dim_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
+    const size_t idx_k_sz = (idx_dim_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n * (size_t) idx_dim_ : 0;
+    const size_t sel_sz = (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n * (size_t) qsa_sel_cap_ : 0;
     const std::array<size_t, 12> attention = {
         2 * heads,                                                                  // qg_
         heads,                                                                      // q_
@@ -1216,7 +1243,7 @@ void Qwen4::assign_scratch() {
         idx_q_sz,                                                                   // idx_q_
         idx_k_sz,                                                                   // idx_kraw_
         sel_sz,                                                                     // qsa_sel_ids_
-        (qsa_sel_cap_ > 0 && !basinkv_on()) ? n : 0                                 // qsa_sel_count_
+        (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n : 0                                 // qsa_sel_count_
     };
     const auto layout = poly_scratch::plan(recurrent, attention);
     const size_t ple_tmp_need = (has_ple_ && runs(ple_layer_))
@@ -2564,7 +2591,9 @@ void Qwen4::on_after_keep(int64_t new_pos) {
 
 bool Qwen4::can_record(int n) const {
     if (!basinkv_on()) return true;
-    return n == 1 && basinkv_ && basinkv_->is_using_uva();
+    // --basinkv-qsa scores blocks with the resident indexer right after each append, which cannot be captured
+    // inside a graph on the background stream: run eager instead.
+    return n == 1 && !basinkv_qsa_on() && basinkv_ && basinkv_->is_using_uva();
 }
 
 void Qwen4::on_before_capture() {
@@ -2580,6 +2609,30 @@ void Qwen4::on_graph_launch() {
         basinkv_->join_all_pending(st_);
         basinkv_->mark_device_state_dirty();
     }
+}
+
+// --basinkv-qsa: score every complete index block of the history with the model's own QSA indexer and hand the
+// reduction onto BasinKV's 16-token blocks straight to its selector, so the Quest/Sphere index never runs.
+void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap) {
+    if (!basinkv_qsa_on() || !basinkv_ || B.idx_block <= 0 || !basin_qsa_buf_ || !basin_bscore_) return;
+    const int ratio = std::max(1, basinkv_->config().block_size / B.idx_block);
+    int64_t first;
+    const int32_t* axes = turns(pos, n, &first);
+    head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
+                   first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+    const int nb4 = (int) ((pos + n) / B.idx_block);
+    const int nb16 = nb4 / ratio;
+    if (nb16 <= 0) return;
+    const size_t iq = (size_t) idx_heads_ * (size_t) idx_dim_;
+    const float* q1 = idx_q_ + (size_t) (n - 1) * iq;
+    // One row: the last token of this step decides what the next step's working set must hold.
+    q4_qsa_score(q1, S.idx_pool, basin_qsa_buf_, nb4, nb4, idx_heads_, idx_dim_, B.idx_block,
+                 pos + n - 1, 1, st_, nullptr);
+    // Fill the whole [n_kv, max_blocks] plane: blocks past nb4 (an incomplete tail, and anything the pool never
+    // reaches) come out -inf, which is what makes the selector leave them where they are.
+    basinkv_qsa_reduce_blocks(basin_qsa_buf_, nb4, basin_bscore_, basin_bscore_blocks_, basin_bscore_blocks_,
+                              ratio, n_kv_, st_);
+    basinkv_->submit_select_from_scores(S.basin_layer, basin_bscore_, st_, cap >= 0 ? cap : opt_.basinkv_cap);
 }
 
 void Qwen4::attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out) {
@@ -2627,7 +2680,21 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
     const int32_t* axes = turns(pos, n, &first);
     const bool graph_cap = recording_ && !direct_;
     const long long* at = graph_cap ? at_ : nullptr;
-    lin(B.wq, xn_, qg_, n, xq_);
+    // --basinkv-qsa: the model's own indexer needs its q/k projections and its pooled block keys on every step,
+    // exactly as in the dense path, so fold them into one mixed GEMM with the attention's q/k/v.
+    bool kvp_done = false;
+    if (B.idx_block > 0 && basinkv_qsa_on()) {
+        const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
+        float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
+        kvp_done = lin_mixed(ws5, ys5, 5, n);
+    }
+    if (!kvp_done) lin(B.wq, xn_, qg_, n, xq_);
+    if (B.idx_block > 0 && basinkv_qsa_on()) {
+        // five-way GEMM refused (more rows than it takes): the indexer's two projections on their own, as the
+        // dense path does them - idx_qraw_ has to be filled here or the score step reads uninitialised memory
+        if (!kvp_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
+        idx_store_pool(B, S, pos, n);
+    }
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
@@ -2637,7 +2704,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
 
     if (graph_cap) {
         if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
-        attn_store(B, S, pos, 1);
+        attn_store(B, S, pos, 1, kvp_done);
         const long long* d_epos = basinkv_->d_eff_pos(S.basin_layer);
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
@@ -2648,16 +2715,17 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
                    d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
         basinkv_->submit_lookahead_graph_f32(S.basin_layer, q_, st_);
     } else if (n == 1) {
-        attn_store(B, S, pos, 1);
+        attn_store(B, S, pos, 1, kvp_done);
         const int64_t epos = basinkv_->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               fdec_f16(q_, hk, hv, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                        score_floats_, st_)))
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                    nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
-        basinkv_->submit_lookahead_f32(S.basin_layer, q_, st_);
+        if (basinkv_qsa_on()) basin_qsa_select(B, S, pos, 1);
+        else basinkv_->submit_lookahead_f32(S.basin_layer, q_, st_);
     } else if (pos + n <= res) {
-        attn_store(B, S, pos, n);
+        attn_store(B, S, pos, n, kvp_done);
         if (n >= kStageRows) {
             if (!(fattn_ && fattn_f16(q_, hk, hv, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                       score_floats_, st_)))
@@ -2672,7 +2740,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
     } else if (n < kStageRows && (windowed_ || in_keep_replay_)) {
         // Long-context speculative decoding window / keep replay: compute K/V once, then step by contiguous
         // block segments so every token attends over the zero-hole sparse hot slab with exact causal ordering.
-        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!kvp_done) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
         const int blk_sz = basinkv_->config().block_size;
@@ -2698,15 +2766,17 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
-        basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_);
+        if (basinkv_qsa_on()) basin_qsa_select(B, S, pos, n);
+        else basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_);
     } else {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
-        attn_store(B, S, pos, n);
+        attn_store(B, S, pos, n, kvp_done);
         attn_basinkv_exact(S, pos, n, q_, att_);
         const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
         const int prime_cap = std::min(64, basinkv_->config().sparse_blocks);
-        if (prime_cap > 0) basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
+        if (basinkv_qsa_on()) basin_qsa_select(B, S, pos, n, prime_cap);
+        else if (prime_cap > 0) basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
     }
 
 #if !defined(STRATA_GPU_METAL)
@@ -3448,7 +3518,7 @@ void Qwen4::block_attend(int64_t pos, int n) {
 void Qwen4::block_rows(int64_t pos, int n) {
     Block& B = blocks_[(size_t) n_layer_];
     CacheSlot& S = slots_[(size_t) n_layer_];
-    if (B.idx_block > 0 && !basinkv_on()) {
+    if (B.idx_block > 0 && (!basinkv_on() || basinkv_qsa_on())) {
         lin(B.idx_k_proj, xn_, idx_kraw_, n);
         idx_store_pool(B, S, pos, n);
     }
@@ -3681,6 +3751,8 @@ void Qwen4::sync_hot_ring(int64_t pos) {
 }
 
 size_t Qwen4::card_row_bytes() const {
+    // --basinkv-qsa keeps the indexer's pooled block keys outside the row cards (they are one vector per
+    // idx_block rows, not per row): the conversation cache is off for that mode rather than half-restored.
     if (basinkv_on()) return (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     size_t kv_b = 0;
     if (nvfp4_kv())
@@ -3699,6 +3771,8 @@ size_t Qwen4::card_row_bytes() const {
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
+    if (basinkv_qsa_on())
+        throw std::logic_error("save_rows: --basinkv-qsa keeps the indexer's block keys outside the row cards");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "save rows kv_stream");
     if (n == 0) return;
@@ -3795,6 +3869,8 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
+    if (basinkv_qsa_on())
+        throw std::logic_error("load_rows: --basinkv-qsa keeps the indexer's block keys outside the row cards");
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");
