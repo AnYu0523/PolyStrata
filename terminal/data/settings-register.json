@@ -54187,6 +54187,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VRAM_POOL_PHYSICAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4367,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "strata-poly: opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1); with --vram-pool, sizes the pool and runtime pressure guard from physical free VRAM (cudaMemGetInfo) instead of the Windows DXGI budget; meant for dedicated GPUs that drive no display (default off, engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_W4A8_CFG",
    "backends": [
     "cuda-hip"

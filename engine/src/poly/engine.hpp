@@ -80,6 +80,9 @@ struct Options {
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
+    bool vram_pool_physical = false; ///< opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): size --vram-pool
+                                     ///< and its runtime guard from physical free VRAM (cudaMemGetInfo) rather than
+                                     ///< the Windows OS DXGI budget; meant for dedicated GPUs that drive no display
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
@@ -277,7 +280,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 5;
+constexpr uint32_t kPolyEngineAbiRev = 6;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1314,6 +1317,7 @@ protected:
     bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
+    bool pool_physical_ = false; ///< pool_on_ with opt-in physical VRAM sizing (ignores Windows DXGI budget)
     size_t pg_ = 0;              ///< the pool's handle size
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
     std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped

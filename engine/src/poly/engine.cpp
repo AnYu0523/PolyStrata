@@ -1261,35 +1261,51 @@ void Engine::vpool_claim(size_t bytes) {
 // sizes the pool from the card's free VRAM.
 bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed) {
     claimed = 0;
+    const bool use_dxgi = !pool_physical_;
     uint8_t local_luid[8] = {};
     const void* luid_ptr = nullptr;
-    if (luid_valid_) {
-        luid_ptr = luid_;
-    } else {
-        cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, device_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
+    if (use_dxgi) {
+        if (luid_valid_) {
+            luid_ptr = luid_;
+        } else {
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, device_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            std::memcpy(local_luid, p.luid, sizeof(local_luid));
+            luid_ptr = local_luid;
         }
-        std::memcpy(local_luid, p.luid, sizeof(local_luid));
-        luid_ptr = local_luid;
+        uint64_t budget = 0, usage = 0;
+        std::string why;
+        if (!strata::platform::gpu_local_memory_budget(luid_ptr, budget, usage, why)) return false;
     }
-    uint64_t budget = 0, usage = 0;
-    std::string why;
-    if (!strata::platform::gpu_local_memory_budget(luid_ptr, budget, usage, why)) return false;
     const size_t step = size_t(256) << 20;
     for (;;) {
-        if (!strata::platform::gpu_local_memory_budget(luid_ptr, budget, usage, why)) break;
+        uint64_t budget = 0, usage = 0;
+        bool dxgi_ok = false;
+        if (use_dxgi) {
+            std::string why;
+            if (!strata::platform::gpu_local_memory_budget(luid_ptr, budget, usage, why)) break;
+            dxgi_ok = true;
+        }
         size_t cuda_free_b = 0, cuda_total_b = 0;
         if (cudaMemGetInfo(&cuda_free_b, &cuda_total_b) != cudaSuccess) {
             (void) cudaGetLastError();
             break;
         }
-        const uint64_t keep = (uint64_t) margin + pg_;
-        if (budget <= usage + keep || cuda_free_b <= keep || vpool_bytes() + pg_ > limit) break;
-        const size_t dxgi_room = (size_t) (budget - usage - margin);
-        const size_t cuda_room = cuda_free_b - margin;
-        const size_t room = std::min({dxgi_room, cuda_room, step, limit - vpool_bytes()});
+        VpoolClaimStepInput in{};
+        in.ignore_dxgi_budget = pool_physical_;
+        in.dxgi_valid = dxgi_ok;
+        in.dxgi_budget_bytes = budget;
+        in.dxgi_usage_bytes = usage;
+        in.cuda_free_bytes = cuda_free_b;
+        in.margin_bytes = margin;
+        in.page_bytes = pg_;
+        in.step_bytes = step;
+        in.current_pool_bytes = vpool_bytes();
+        in.limit_bytes = limit;
+        const size_t room = (size_t) compute_vpool_claim_step(in);
         if (room < pg_) break;
         const size_t before = vpool_.size();
         vpool_claim(room);
@@ -1407,6 +1423,7 @@ VramBudgetConfig Engine::vram_budget_config() const {
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
+    cfg.ignore_dxgi_budget = pool_physical_;
 #ifdef _WIN32
     cfg.wddm_active = true;
     // DXGI CurrentBudget already accounts for WDDM OS/DWM overhead; scale the WDDM shrink floor to
@@ -1538,7 +1555,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
 #endif
         if (!dec.can_cover_need) {
             const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-            if (snap.dxgi_valid &&
+            if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
                 vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
                     snap.dxgi_budget_bytes) {
                 return false;
@@ -1593,7 +1610,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
     }
     if (!dec.can_cover_need) {
         const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-        if (snap.dxgi_valid &&
+        if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
             vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
                 snap.dxgi_budget_bytes) {
             return false;
@@ -3054,14 +3071,33 @@ void Engine::fill_expert_cache() {
         // the expert cache filled all of it, and every prompt past a few dozen words then failed with "no VRAM for
         // the prompt products' work memory".
         const size_t cap = std::min(free_b > reserve ? free_b - reserve : (size_t) 0, limit);
+#ifdef _WIN32
+        if (pool_physical_) {
+            uint64_t dxgi_b = 0, dxgi_u = 0;
+            std::string why;
+            std::string dxgi_note;
+            if (luid_valid_ && strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why)) {
+                dxgi_note = " (" + std::to_string(dxgi_b >> 20) + " MiB)";
+            }
+            std::fprintf(stderr,
+                         "strata-poly: WARNING: --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1 ignores the Windows "
+                         "DXGI budget%s; use only on a dedicated GPU with no display attached (exceeding DXGI budget "
+                         "on a display-driving GPU can cause WDDM spillover to system RAM)\n",
+                         dxgi_note.c_str());
+        }
+#endif
         size_t by_budget = 0;
-        const bool budgeted = vpool_claim_to_budget(reserve, cap, by_budget);
-        if (!budgeted) vpool_claim(cap);
+        const bool handled = vpool_claim_to_budget(reserve, cap, by_budget);
+        if (!handled) vpool_claim(cap);
+        const bool under_os_budget = handled && !pool_physical_;
         pool_claimed_ = vpool_bytes() > 0;   // a card with nothing to spare keeps the maps that create their handles
         std::fprintf(stderr, "strata-poly: VRAM pool: %zu MiB claimed for the run (the card had %zu MiB free; margin left "
                              "outside it %d MiB, %s; the most the model can use: %zu MiB)\n",
                      vpool_bytes() >> 20, free_b >> 20, reserve_mib_,
-                     budgeted ? "under the OS's budget for this process" : "of the card's free VRAM", limit >> 20);
+                     under_os_budget ? "under the OS's budget for this process"
+                                     : (pool_physical_ ? "of the card's physical free VRAM (OS DXGI budget ignored)"
+                                                       : "of the card's free VRAM"),
+                     limit >> 20);
         free_b = vpool_bytes();
         reserve = stage_map_.base ? 0 : stage_slack;
         if (free_b <= reserve) return short_of(0, 0);
@@ -4327,6 +4363,12 @@ void Engine::load(const Options& o) {
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
+    // STRATA_VRAM_POOL_PHYSICAL=1: --vram-pool-physical (opt-in; default off)
+    if (const char* v = std::getenv("STRATA_VRAM_POOL_PHYSICAL"); v && *v) {
+        opt_.vram_pool_physical = (v && v[0] == '1') || v[0] == 't' || v[0] == 'T' ||
+                                  v[0] == 'y' || v[0] == 'Y' ||
+                                  std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
+    }
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
     // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
     // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows
@@ -4434,6 +4476,10 @@ void Engine::load(const Options& o) {
     pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
+    pool_physical_ = pool_on_ && opt_.vram_pool_physical;
+    if (opt_.vram_pool_physical && !pool_on_)
+        std::fprintf(stderr, "strata-poly: --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL applies only with "
+                             "--vram-pool: ignored\n");
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
