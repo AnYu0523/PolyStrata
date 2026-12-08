@@ -1950,6 +1950,248 @@ int main() {
                           "#496: reject --ple-gguf on non-qwen4exp model");
     }
 
+    // 11. PR #557: opt-in --basinkv-qsa (multi-layer QSA trunk selection, blk.40 MTP draft guard,
+    //     short-context parity, long-context multi-layer async decode, and conversation-cache save/load roundtrip).
+#if !defined(STRATA_GPU_METAL)
+    {
+        constexpr uint32_t kTrunk = 4, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
+        constexpr uint32_t kHead = 8, kKv = 2, kDim = 64, kRot = 64;
+        constexpr uint32_t kSDim = 64, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
+        constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
+        constexpr uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = 16;
+
+        const fs::path q4_qsa_path = tmp.path / "qwen4_basinkv_qsa.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            // Trunk: GDN, Full+QSA, GDN, Full+QSA; MTP blk.4: Full with compress_ratios[4]=4 (to test P1 #1 guard!)
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 1u, 0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u, 4u, 4u});
+            m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+            m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+            m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+
+            uint32_t seed = 5570;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 0 || il == 2) {
+                    m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                    // Only trunk layers have indexer weights; omitting them on blk.4 proves blk.4 is never loaded
+                    // under --basinkv-qsa (P1 #1 guard)!
+                    if (il < kTrunk) {
+                        m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                        m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                        m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                        m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+                    }
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * kEmbd, kEmbd}, ++seed);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.write(q4_qsa_path);
+        }
+
+        // 11a. Validation rejects --basinkv-qsa without --basinkv and on non-qwen4exp
+        auto expect_qsa_reject = [&](const fs::path& model, bool basinkv, bool qsa, const char* substr,
+                                     const char* label) {
+            Options o;
+            o.model = model.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.draft = false;
+            o.basinkv = basinkv;
+            o.basinkv_resident = 256;
+            o.basinkv_qsa = qsa;
+            bool rejected = false;
+            try {
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find(substr) != std::string::npos;
+                if (!rejected) std::fprintf(stderr, "  unexpected error for %s: %s\n", label, e.what());
+            }
+            expect(rejected, label);
+        };
+        expect_qsa_reject(q4_qsa_path, false, true, "requires --basinkv",
+                          "#557: reject --basinkv-qsa without --basinkv");
+        expect_qsa_reject(inkling_path, true, true, "supported only for Qwen4",
+                          "#557: reject --basinkv --basinkv-qsa on non-qwen4exp");
+
+        // 11b. Short-context parity (<= 256 resident): default --basinkv vs --basinkv --basinkv-qsa bit-exact
+        {
+            auto make_opts = [&](bool basinkv, bool qsa, bool draft) {
+                Options o;
+                o.model = q4_qsa_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.draft = draft;
+                o.window = draft ? 4 : 1;
+                o.basinkv = basinkv;
+                o.basinkv_resident = 256;
+                o.basinkv_cap = 4;
+                o.basinkv_qsa = qsa;
+                return o;
+            };
+            const int32_t short_toks[12] = {1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45};
+            auto e_quest = Engine::open(make_opts(true, false, false));
+            auto e_qsa = Engine::open(make_opts(true, true, false));
+            e_quest->eval(short_toks, 12, true);
+            e_qsa->eval(short_toks, 12, true);
+            std::vector<float> l_quest(e_quest->logits(), e_quest->logits() + e_quest->n_vocab());
+            std::vector<float> l_qsa(e_qsa->logits(), e_qsa->logits() + e_qsa->n_vocab());
+            int32_t next_tok = most_likely(l_qsa.data(), (int) l_qsa.size());
+            e_quest->eval(&next_tok, 1, true);
+            e_qsa->eval(&next_tok, 1, true);
+            std::vector<float> l_quest2(e_quest->logits(), e_quest->logits() + e_quest->n_vocab());
+            std::vector<float> l_qsa2(e_qsa->logits(), e_qsa->logits() + e_qsa->n_vocab());
+            expect(l_quest == l_qsa && l_quest2 == l_qsa2,
+                   "#557: short-context --basinkv-qsa matches --basinkv bit-exact");
+            expect(e_qsa->row_bytes() == e_quest->row_bytes() + 2 * (size_t) kIdxDim * sizeof(float),
+                   "#557: card_row_bytes() adds trunk-only idx_pool (2 trunk QSA slots, excludes blk.4)");
+
+            // 11c. Long-context (> 256 resident) with BOTH --no-draft and --draft (blk.4 guard + MTP draft/verify)
+            //      and conversation-cache save_rows/save_state -> reset -> load_rows/load_state roundtrip (P1 #2)
+            for (bool with_draft : {false, true}) {
+                auto eng = Engine::open(make_opts(true, true, with_draft));
+                std::vector<int32_t> prompt(301);
+                for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (int32_t) ((i * 7 + 3) % kVocab);
+                // Prefill in chunks across resident boundary (256)
+                for (size_t off = 0; off < prompt.size(); off += 64) {
+                    const int m = (int) std::min<size_t>(64, prompt.size() - off);
+                    eng->eval(prompt.data() + off, m, off + (size_t) m == prompt.size());
+                }
+                bool finite_ok = true;
+                for (int v = 0; v < eng->n_vocab(); ++v) finite_ok = finite_ok && std::isfinite(eng->logits()[v]);
+
+                // Save conversation rows + state at unaligned pos = 301 (301 % 4 == 1 tests idx_pool + idx_raw_ring!)
+                const size_t rb = eng->row_bytes();
+                const size_t sb = eng->state_bytes();
+                expect(rb > 0 && sb > 0, with_draft ? "#557: card_row_bytes() > 0 with --draft"
+                                                    : "#557: card_row_bytes() > 0 with --no-draft");
+                std::vector<uint8_t> saved_rows((size_t) prompt.size() * rb);
+                std::vector<uint8_t> saved_state(sb);
+                eng->save_rows(0, (int64_t) prompt.size(), saved_rows.data());
+                eng->save_state(saved_state.data());
+
+                // Run 20 decode steps across multiple block boundaries (301..320); with --draft also draft & verify!
+                std::vector<int32_t> gen_orig;
+                int32_t tok = most_likely(eng->logits(), eng->n_vocab());
+                for (int step = 0; step < 20; ++step) {
+                    gen_orig.push_back(tok);
+                    const float* step_logits = nullptr;
+                    if (with_draft && eng->drafts()) {
+                        float prob = 0.f;
+                        const int32_t g = eng->draft(tok, 0, &prob);
+                        finite_ok = finite_ok && g >= 0 && g < eng->n_vocab();
+                        const int32_t win[2] = {tok, g};
+                        eng->window(win, 2);
+                        step_logits = eng->logits_of(0);
+                        const int32_t t0 = most_likely(step_logits, eng->n_vocab());
+                        eng->keep(1);
+                        tok = t0;
+                    } else {
+                        eng->eval(&tok, 1, true);
+                        step_logits = eng->logits();
+                        tok = most_likely(step_logits, eng->n_vocab());
+                    }
+                    for (int v = 0; v < eng->n_vocab(); ++v) finite_ok = finite_ok && std::isfinite(step_logits[v]);
+                }
+
+                // Reset, restore saved conversation rows + state twice, and verify restored continuation across
+                // a QSA idx_block boundary (301..305, exercising restored idx_raw_ring tail + idx_pool) is finite
+                // and bit-exact deterministic (zero uninitialized memory, P1 #2).
+                auto run_restored = [&]() {
+                    eng->reset();
+                    eng->load_rows(saved_rows.data(), 0, (int64_t) prompt.size(), 0, (int64_t) prompt.size());
+                    eng->load_state(saved_state.data(), (int64_t) prompt.size());
+                    int32_t t_cur = gen_orig[0];
+                    for (int s = 0; s < 5; ++s) {
+                        eng->eval(&t_cur, 1, true);
+                        t_cur = most_likely(eng->logits(), eng->n_vocab());
+                    }
+                    return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+                };
+                const std::vector<float> r1 = run_restored();
+                const std::vector<float> r2 = run_restored();
+                bool restore_ok = !r1.empty() && r1 == r2;
+                for (float v : r1) restore_ok = restore_ok && std::isfinite(v);
+
+                expect(finite_ok && restore_ok,
+                       with_draft ? "#557: long-context --basinkv-qsa + --draft (blk.40 guard) + save/load roundtrip"
+                                  : "#557: long-context --basinkv-qsa + --no-draft + save/load roundtrip");
+            }
+        }
+    }
+#endif
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
