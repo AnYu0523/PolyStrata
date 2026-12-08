@@ -353,7 +353,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             gpu = dict(GPU_NV, arch="89")
             argv = ["setup.py", "--custom-gguf", str(folder), "--vision", "gpu", "--mtp", "off", "--yes", "--no-start"]
             # Exercise CLI detection and dispatch with no explicit family, size or GGUF directory.
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "linux"), \
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
                     mock.patch.dict(fam["sha256"], {projector.name: (4, "unused")}), \
                     mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
                                         installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
@@ -811,7 +811,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
         return InstallQwen4OnStrataPoly._run_install(self, t, a, gpu=gpu, hip=hip, verify=verify)
 
     def test_poly_kv_card_gates_nvfp4_and_fp4(self):
-        with mock.patch.object(sys, "platform", "linux"):
+        with mock.patch.object(setup.sys, "platform", "linux"):
             for kv in ("nvfp4", "fp4"):
                 self.assertTrue(setup.poly_kv_card(kv, {"arch": 80}, hip=False))
                 self.assertTrue(setup.poly_kv_card(kv, self.GPU_SM86, hip=False))
@@ -821,12 +821,12 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                 self.assertFalse(setup.poly_kv_card(kv, {}, hip=False))
                 self.assertFalse(setup.poly_kv_card(kv, GPU_AMD, hip=True))
                 self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=True))
-        with mock.patch.object(sys, "platform", "darwin"):
+        with mock.patch.object(setup.sys, "platform", "darwin"):
             for kv in ("nvfp4", "fp4"):
                 self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=False))
 
     def test_qwen4_accepts_nvfp4_and_fp4_on_sm86_and_roundtrips(self):
-        with mock.patch.object(sys, "platform", "linux"):
+        with mock.patch.object(setup.sys, "platform", "linux"):
             for fam_name, model, cfg_name in (
                 ("qwen4", "UD-IQ2_XS", "strata-qwen4-ud-iq2_xs.json"),
                 ("qwen4-gsq", "IQ2_S", "strata-qwen4-gsq-iq2_s.json"),
@@ -866,7 +866,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                 self.assertEqual(setup.choices_from_config(p)["kv"], "nvfp4")
 
     def test_qwen4_default_without_kv_stays_fp16(self):
-        with mock.patch.object(sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=None)
             rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_SM86, hip=False)
@@ -882,7 +882,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
             ("metal_nvfp4", "darwin", self.GPU_SM86, False, "nvfp4"),
         ]
         for label, plat, gpu, hip, cli_kv in cases:
-            with self.subTest(label=label), mock.patch.object(sys, "platform", plat), \
+            with self.subTest(label=label), mock.patch.object(setup.sys, "platform", plat), \
                     tempfile.TemporaryDirectory() as tmp:
                 t = Path(tmp)
                 a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=cli_kv)
@@ -894,7 +894,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                 self.assertNotIn("--kv", cfg["args"])
 
     def test_qwen4_multi_gpu_warns_when_any_card_is_below_sm80(self):
-        with mock.patch.object(sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             c0 = dict(self.GPU_SM86, index=0, count=2)
             c1 = dict(self.GPU_SM75, index=1, count=2)
@@ -940,7 +940,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                 gpu = dict(self.GPU_SM86)
                 argv = ["setup.py", "--custom-gguf", str(folder), "--kv", cli_kv,
                         "--vision", "no", "--mtp", "off", "--yes", "--no-start"]
-                with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "linux"), \
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
                         mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
                                             installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
                                             gpus=lambda: [gpu], amd_gpus=lambda: [], gpu_info=lambda i: gpu,
@@ -964,7 +964,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
             t = Path(tmp)
             gpu = dict(self.GPU_SM86, vram_gb=24.0)
             argv = ["setup.py", "--family", "qwen", "--model", "IQ3_XXS", "--kv", "nvfp4", "--yes", "--no-start"]
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "linux"), \
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
                     mock.patch.multiple(setup, ROOT=t, GPU_PICK=None, OLD_GPUS=False,
                                         move_over_old_layout=lambda: None, installed_configs=lambda: [],
                                         data_folder_for=lambda a: (t / "data", []),
@@ -1002,7 +1002,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                     (out_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out_dir / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
 
-            with mock.patch.object(sys, "platform", "linux"), mock.patch.multiple(
+            with mock.patch.object(setup.sys, "platform", "linux"), mock.patch.multiple(
                 setup, ROOT=t, home=lambda: t, free_gb=lambda p: 500.0, pip_install=lambda *a, **k: None,
                 get_llama_cpp=lambda: None, get_poly_prebuilt=lambda g: True, build_engine_poly=lambda *a, **k: eng,
                 engine_lib_dirs=lambda e: [], download=fake_download, check_shards=lambda s: None,
