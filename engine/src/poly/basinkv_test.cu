@@ -990,6 +990,251 @@ void test_cap_override_exceeds_transfer_cap() {
     }
 }
 
+// ---- Test 9: QSA index-block -> BasinKV block reduction (basinkv_qsa_reduce_blocks) ----
+// The Qwen4 QSA indexer emits one scalar per `idx_block` tokens; the pool selects in `block_size` units. The
+// reduction takes the max of the `ratio` index blocks that tile each pool block and broadcasts it over the KV
+// heads. Pure data-mapping test, no pool involved, so it also pins the -inf tail semantics the selector relies on.
+void test_qsa_reduce_blocks() {
+    std::printf("Test 9: basinkv_qsa_reduce_blocks (per-block max, KV-head broadcast, stride, partial tail)...\n");
+    const int32_t ratio = 4;     // Qwen4: block_size 16 / idx_block 4
+    const int32_t n_qsa = 26;    // deliberately NOT a multiple of ratio -> partial tail block
+    const int32_t n_out = 8;     // 6 full blocks [0..23] + one 4-wide + tail [24,25]
+    const int32_t stride = 10;   // > n_out: columns [8,9] are padding and must stay untouched
+    const int32_t n_kv = 3;
+
+    std::vector<float> h_qsa(static_cast<size_t>(n_qsa)), h_out(static_cast<size_t>(n_kv) * stride, -12345.0f);
+    for (int32_t i = 0; i < n_qsa; ++i) h_qsa[i] = 0.5f * static_cast<float>(i) - 3.0f;
+    // Plant a distinct maximum inside individual output blocks so an off-by-one lands on the wrong value.
+    h_qsa[0] = 7.0f;
+    h_qsa[5] = -9.0f;
+    h_qsa[9] = 11.5f;
+    h_qsa[19] = 3.25f;
+    h_qsa[25] = 42.25f;   // tail block 6 = [24,25] -> this must be its max
+
+    float* d_qsa = nullptr;
+    float* d_out = nullptr;
+    check_cuda(cudaMalloc(&d_qsa, h_qsa.size() * sizeof(float)), "t9 dqsa");
+    check_cuda(cudaMalloc(&d_out, h_out.size() * sizeof(float)), "t9 dout");
+    check_cuda(cudaMemcpy(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), cudaMemcpyHostToDevice), "t9 h2d qsa");
+    check_cuda(cudaMemcpy(d_out, h_out.data(), h_out.size() * sizeof(float), cudaMemcpyHostToDevice), "t9 h2d out");
+
+    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, stride, ratio, n_kv);
+    check_cuda(cudaDeviceSynchronize(), "t9 sync");
+
+    std::vector<float> got(h_out.size());
+    check_cuda(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "t9 d2h");
+
+    int mismatches = 0;
+    for (int32_t b = 0; b < n_out; ++b) {
+        const int32_t lo = b * ratio;
+        const int32_t hi = std::min(lo + ratio, n_qsa);
+        float m = -INFINITY;
+        for (int32_t i = lo; i < hi; ++i) m = std::max(m, h_qsa[i]);
+        for (int32_t h = 0; h < n_kv; ++h) {
+            const float v = got[static_cast<size_t>(h) * stride + b];
+            if (v != m) {
+                std::fprintf(stderr, "FAIL: reduce[h=%d][b=%d]=%g expected %g\n", h, b, v, m);
+                ++mismatches;
+            }
+        }
+    }
+    expect_true(mismatches == 0, "every pool block takes the max of its ratio index blocks, on every KV head");
+    expect_true(got[6] == 42.25f, "partial tail block takes the max over the index blocks that exist");
+
+    int pad_touched = 0;
+    for (int32_t h = 0; h < n_kv; ++h) {
+        for (int32_t b = n_out; b < stride; ++b) {
+            if (got[static_cast<size_t>(h) * stride + b] != -12345.0f) ++pad_touched;
+        }
+    }
+    expect_true(pad_touched == 0, "columns past n_out_blocks (out_stride padding) are never written");
+
+    // An all -inf plane must reduce to -inf: that is what leaves un-reached blocks where they are.
+    std::vector<float> h_neg(static_cast<size_t>(n_qsa), -INFINITY);
+    std::vector<float> h_neg_out(static_cast<size_t>(n_kv) * stride, 0.0f);
+    check_cuda(cudaMemcpy(d_qsa, h_neg.data(), h_neg.size() * sizeof(float), cudaMemcpyHostToDevice), "t9 h2d neg");
+    check_cuda(cudaMemcpy(d_out, h_neg_out.data(), h_neg_out.size() * sizeof(float), cudaMemcpyHostToDevice), "t9 h2d nout");
+    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, stride, ratio, n_kv);
+    check_cuda(cudaDeviceSynchronize(), "t9 neg sync");
+
+    std::vector<float> got_neg(h_neg_out.size());
+    check_cuda(cudaMemcpy(got_neg.data(), d_out, got_neg.size() * sizeof(float), cudaMemcpyDeviceToHost), "t9 neg d2h");
+    int not_inf = 0;
+    for (int32_t h = 0; h < n_kv; ++h) {
+        for (int32_t b = 0; b < n_out; ++b) {
+            if (!std::isinf(got_neg[static_cast<size_t>(h) * stride + b])) ++not_inf;
+        }
+    }
+    expect_true(not_inf == 0, "an all -inf score plane reduces to -inf (no NaN resurrection)");
+
+    // Degenerate arguments must return without touching memory or crashing (they are early-returns).
+    basinkv_qsa_reduce_blocks(nullptr, n_qsa, d_out, n_out, stride, ratio, n_kv);
+    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, nullptr, n_out, stride, ratio, n_kv);
+    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, 0, stride, ratio, n_kv);
+    basinkv_qsa_reduce_blocks(d_qsa, 0, d_out, n_out, stride, ratio, n_kv);
+    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, stride, 0, n_kv);
+    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, stride, ratio, 0);
+    check_cuda(cudaDeviceSynchronize(), "t9 degenerate sync");
+    expect_true(true, "degenerate reduce arguments return cleanly");
+
+    cudaFree(d_out);
+    cudaFree(d_qsa);
+}
+
+// ---- Test 10: submit_select_from_scores - an external QSA score plane drives admit/evict ----
+// Covers the entry point the model actually calls: `[H_kv, max_blocks]` scores produced elsewhere, selection and
+// prefetch on the pool's background stream, gather untouched. Runs several layers in one pool (the real model has
+// ten) and leaves the last layer alone as the "flag absent" control.
+void test_qsa_submit_select(bool disable_uva) {
+    std::printf("Test 10: submit_select_from_scores (%s): external plane, multi-layer admit/evict...\n",
+                disable_uva ? "non-UVA" : "UVA");
+    BasinKvConfig cfg;
+    cfg.n_layers = 4;
+    cfg.n_head_q = 16;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 10;
+    cfg.local_blocks = 4;      // W = 16 resident blocks = 256 tokens
+    cfg.max_seq_len = 2048;    // M = 128 blocks
+    cfg.transfer_cap = 4;
+    cfg.successor_cofetch = false;
+    cfg.index_mode = BasinIndexMode::kQuestInt8;
+    cfg.host_quant = BasinHostQuant::kInt8;
+    cfg.disable_uva = disable_uva;
+
+    BasinKvPool pool;
+    pool.init(cfg);
+    if (disable_uva) expect_true(!pool.is_using_uva(), "disable_uva forces the staged gather path");
+
+    const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const int32_t kv_stride = Hk * D;
+    const int32_t B = cfg.block_size;
+    const int32_t M = cfg.max_blocks();
+    const int32_t W = cfg.resident_blocks();
+    const int32_t prefill_n = 1024;                 // 64 blocks, W = 16 -> 48 blocks live on the host
+    const int32_t nb = prefill_n / B;
+
+    // V[0] of every element in block b carries b, so a wrong slot shows up as a wrong number.
+    std::vector<float> h_k(static_cast<size_t>(prefill_n) * kv_stride, 0.0f);
+    std::vector<float> h_v(static_cast<size_t>(prefill_n) * kv_stride, 0.0f);
+    for (int32_t t = 0; t < prefill_n; ++t) {
+        for (int32_t h = 0; h < Hk; ++h) {
+            const size_t base = (static_cast<size_t>(t) * Hk + h) * D;
+            h_k[base] = 0.25f * static_cast<float>(t % 97);
+            h_v[base] = static_cast<float>(t / B);
+        }
+    }
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t10 dk");
+        check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t10 dv");
+        check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t10 h2d k");
+        check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t10 h2d v");
+        pool.append_prefill_chunk_f32(l, d_k, d_v, 0, prefill_n);
+        cudaFree(d_v);
+        cudaFree(d_k);
+    }
+    check_cuda(cudaDeviceSynchronize(), "t10 prefill sync");
+    expect_true(pool.seq_len(0) == prefill_n, "prefill advanced the layer to 1024 tokens (64 blocks, W=16)");
+
+    // Snapshot every layer right after prefill. The last layer is never submitted and must stay identical.
+    std::vector<std::vector<int32_t>> g2c0(cfg.n_layers), c2g0(cfg.n_layers);
+    for (int32_t l = 0; l < cfg.n_layers; ++l) pool.read_page_tables(l, g2c0[l], c2g0[l]);
+
+    const int32_t cap = 4;
+    const int32_t elig_start = cfg.sink_blocks;
+    const int32_t elig_end = std::min<int32_t>(M, std::max<int32_t>(0, nb - cfg.local_blocks));
+
+    std::vector<std::vector<int32_t>> targets_of(cfg.n_layers);
+    std::vector<float*> d_scores(cfg.n_layers, nullptr);
+
+    for (int32_t l = 0; l < cfg.n_layers - 1; ++l) {
+        // Pick eligible blocks that are genuinely off-GPU right now, rather than assuming the backfill order.
+        std::vector<int32_t>& targets = targets_of[l];
+        for (int32_t b = elig_start; b < elig_end && static_cast<int32_t>(targets.size()) < cap; ++b) {
+            bool resident = false;
+            for (int32_t h = 0; h < Hk; ++h) {
+                if (c2g0[l][static_cast<size_t>(h) * M + b] >= 0) resident = true;
+            }
+            if (!resident) targets.push_back(b);
+        }
+        expect_true(static_cast<int32_t>(targets.size()) == cap, "found enough off-GPU eligible blocks to select");
+
+        // Everything else stays -inf, exactly like the tail of the model's own plane.
+        std::vector<float> h_scores(static_cast<size_t>(Hk) * M, -INFINITY);
+        for (int32_t h = 0; h < Hk; ++h) {
+            for (size_t i = 0; i < targets.size(); ++i) {
+                h_scores[static_cast<size_t>(h) * M + targets[i]] = 1000.0f - static_cast<float>(i);
+            }
+        }
+        check_cuda(cudaMalloc(&d_scores[l], h_scores.size() * sizeof(float)), "t10 dscore");
+        check_cuda(cudaMemcpy(d_scores[l], h_scores.data(), h_scores.size() * sizeof(float), cudaMemcpyHostToDevice),
+                   "t10 h2d score");
+        pool.submit_select_from_scores(l, d_scores[l], nullptr, cap);
+    }
+    check_cuda(cudaDeviceSynchronize(), "t10 select sync");
+
+    for (int32_t l = 0; l < cfg.n_layers - 1; ++l) {
+        std::vector<int32_t> g2c, c2g;
+        pool.read_page_tables(l, g2c, c2g);
+        verify_page_table_invariants(pool, l, disable_uva ? "t10_non_uva" : "t10_uva");
+
+        int missing = 0;
+        for (int32_t t : targets_of[l]) {
+            bool in_gpu = false;
+            for (int32_t h = 0; h < Hk; ++h) {
+                if (c2g[static_cast<size_t>(h) * M + t] >= 0) in_gpu = true;
+            }
+            if (!in_gpu) ++missing;
+        }
+        expect_true(missing == 0, "every block the plane ranked top-k is resident after submit_select_from_scores");
+
+        // Nothing outside the supplied plane may be admitted: the Quest/Sphere index must not be consulted.
+        int foreign = 0;
+        for (int32_t h = 0; h < Hk; ++h) {
+            for (int32_t b = elig_start; b < elig_end; ++b) {
+                const bool before = c2g0[l][static_cast<size_t>(h) * M + b] >= 0;
+                const bool now = c2g[static_cast<size_t>(h) * M + b] >= 0;
+                if (now && !before &&
+                    std::find(targets_of[l].begin(), targets_of[l].end(), b) == targets_of[l].end()) {
+                    ++foreign;
+                }
+            }
+        }
+        expect_true(foreign == 0, "no block outside the supplied score plane is admitted (Quest index unused)");
+
+        // The gather still has to move the right bytes into the right slot.
+        std::vector<uint16_t> hot_v(static_cast<size_t>(cfg.resident_tokens()) * kv_stride);
+        check_cuda(cudaMemcpy(hot_v.data(), pool.hot_v(l), hot_v.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                   "t10 d2h hot_v");
+        int bad_gather = 0;
+        for (int32_t h = 0; h < Hk; ++h) {
+            for (int32_t b = elig_start; b < elig_end; ++b) {
+                const int32_t slot = c2g[static_cast<size_t>(h) * M + b];
+                if (slot < cfg.sink_blocks || slot >= cfg.local_slot_start()) continue;
+                const size_t idx = (static_cast<size_t>(slot) * B * Hk + h) * D;
+                const float got = __half2float(*reinterpret_cast<const half*>(&hot_v[idx]));
+                if (std::fabs(got - static_cast<float>(b)) > 0.5f) ++bad_gather;
+            }
+        }
+        expect_true(bad_gather == 0, "gathered cold blocks carry their own V data (slot content matches block index)");
+    }
+
+    // The untouched layer is the flag-absent control: page tables must be byte-identical to the pre-submit snapshot.
+    std::vector<int32_t> g2c3, c2g3;
+    pool.read_page_tables(cfg.n_layers - 1, g2c3, c2g3);
+    expect_true(g2c3 == g2c0[cfg.n_layers - 1] && c2g3 == c2g0[cfg.n_layers - 1],
+                "a layer that never calls submit_select_from_scores keeps its page tables byte-identical");
+
+    for (float* p : d_scores) {
+        if (p) cudaFree(p);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1013,6 +1258,9 @@ int main() {
     test_cuda_graph_replay();
     test_truncate_materialize_export_import();
     test_cap_override_exceeds_transfer_cap();
+    test_qsa_reduce_blocks();
+    test_qsa_submit_select(false);
+    test_qsa_submit_select(true);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);
