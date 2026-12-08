@@ -1740,8 +1740,10 @@ __global__ void prefill_seal_full_blocks_kernel(
             s_max[d] = mx;
         }
         __syncthreads();
-        seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
-                             idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        // Externally scored layer (--basinkv-qsa trunk): no summary slot to seal.
+        if (idx_k_min != nullptr)
+            seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
+                                 idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
     }
 }
 
@@ -1814,8 +1816,10 @@ __global__ void seal_hot_slot_block_kernel(
             s_max[d] = mx;
         }
         __syncthreads();
-        seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
-                             idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        // Externally scored layer (--basinkv-qsa trunk): no summary slot to seal.
+        if (idx_k_min != nullptr)
+            seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
+                                 idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
     }
 }
 
@@ -2207,6 +2211,14 @@ struct BasinKvPool::Impl {
     void launch_score(int32_t l, const float* q_dev, float* out_dev,
                       int32_t elig_start, int32_t elig_end, const int32_t* d_seq_len_ptr,
                       cudaStream_t stream) {
+        if (cfg.index_mode == BasinIndexMode::kQuestInt8 &&
+            layers[static_cast<size_t>(l)].idx_k_min == nullptr)
+            throw std::logic_error("BasinKV: launch_score on a layer without a block summary index "
+                                   "(it must be scored through submit_select_from_scores)");
+        if (cfg.index_mode == BasinIndexMode::kSphereInt4 &&
+            layers[static_cast<size_t>(l)].sphere_packed == nullptr)
+            throw std::logic_error("BasinKV: launch_score on a layer without a block summary index "
+                                   "(it must be scored through submit_select_from_scores)");
         LayerState& st = layers[static_cast<size_t>(l)];
         const int32_t M = cfg.max_blocks();
         const int32_t G = cfg.gqa_group();
@@ -2805,17 +2817,22 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
                 bck(cudaMallocHost(&st.host_v_scale, host_sc_bytes), "host_v_scale");
             }
 
-            if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-                bck(cudaMalloc(&st.sphere_packed, static_cast<size_t>(Hk) * M * (D / 2)), "sphere_packed");
-                bck(cudaMalloc(&st.sphere_scale,  static_cast<size_t>(Hk) * M * sizeof(float)), "sphere_scale");
-                bck(cudaMalloc(&st.sphere_radii,  static_cast<size_t>(Hk) * M * 2 * sizeof(half)), "sphere_radii");
-            } else {
-                bck(cudaMalloc(&st.idx_k_min,  static_cast<size_t>(Hk) * M * D), "idx_k_min");
-                bck(cudaMalloc(&st.idx_k_max,  static_cast<size_t>(Hk) * M * D), "idx_k_max");
-                bck(cudaMalloc(&st.idx_smin,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smin");
-                bck(cudaMalloc(&st.idx_smax,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smax");
-                bck(cudaMalloc(&st.tail_k_min, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_min");
-                bck(cudaMalloc(&st.tail_k_max, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_max");
+            // Block summary index: kept only for layers that seal and score with it. Layers below
+            // `summary_first_layer` are scored externally (--basinkv-qsa trunk) and never read it, so
+            // their seal kernels see null and skip the write. ~16 MiB/layer at 256K context.
+            if (cfg.layer_has_summary(l)) {
+                if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
+                    bck(cudaMalloc(&st.sphere_packed, static_cast<size_t>(Hk) * M * (D / 2)), "sphere_packed");
+                    bck(cudaMalloc(&st.sphere_scale,  static_cast<size_t>(Hk) * M * sizeof(float)), "sphere_scale");
+                    bck(cudaMalloc(&st.sphere_radii,  static_cast<size_t>(Hk) * M * 2 * sizeof(half)), "sphere_radii");
+                } else {
+                    bck(cudaMalloc(&st.idx_k_min,  static_cast<size_t>(Hk) * M * D), "idx_k_min");
+                    bck(cudaMalloc(&st.idx_k_max,  static_cast<size_t>(Hk) * M * D), "idx_k_max");
+                    bck(cudaMalloc(&st.idx_smin,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smin");
+                    bck(cudaMalloc(&st.idx_smax,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smax");
+                    bck(cudaMalloc(&st.tail_k_min, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_min");
+                    bck(cudaMalloc(&st.tail_k_max, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_max");
+                }
             }
 
             bck(cudaMalloc(&st.d_seq_len, sizeof(int32_t)), "d_seq_len");
@@ -3456,6 +3473,9 @@ void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* 
     const int32_t B = impl_->cfg.block_size;
     // Short context (<= W * B): all blocks are already resident linearly -> zero evictions/gathers needed!
     if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    // Externally scored layer (--basinkv-qsa trunk) has no Quest/Sphere lookahead to run; its blocks
+    // are selected by submit_select_from_scores(). Degrade to "no lookahead" instead of scoring null.
+    if (!st.idx_k_min && !st.sphere_packed) return;
 
     const int32_t nb = (st.seq_len + B - 1) / B;
     const int32_t elig_start = impl_->cfg.sink_blocks;
@@ -3627,6 +3647,8 @@ void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, 
     st.device_state_dirty = true;
 
     if (impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    // Externally scored layer (--basinkv-qsa trunk): nothing to score here (see submit_lookahead_f32).
+    if (!st.idx_k_min && !st.sphere_packed) return;
 
     // Fork bg_stream inside the CUDA graph capture
     bck(cudaEventRecord(st.q_ready_event, ms), "q_ready_event(graph)");
@@ -3783,6 +3805,8 @@ void BasinKvPool::read_quest_index(int32_t layer, std::vector<int8_t>& k_min, st
     impl_->validate_layer(layer);
     if (impl_->cfg.index_mode != BasinIndexMode::kQuestInt8)
         throw std::logic_error("BasinKV: read_quest_index called in non-Quest mode");
+    if (!impl_->layers[static_cast<size_t>(layer)].idx_k_min)
+        throw std::logic_error("BasinKV: read_quest_index on a layer without a block summary index");
     ScopedDevice dev(impl_->cfg.device_id);
     cudaStream_t s = to_stream(stream);
     wait_layer_ready(layer, stream);
