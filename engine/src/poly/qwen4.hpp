@@ -246,6 +246,10 @@ private:
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }
+    /// The dense QSA *selection* path (q4_qsa_topk + q4_qsa_attend, and the split-K planes they read in score_)
+    /// only runs when BasinKV is off: --basinkv-qsa hands its score plane to BasinKvPool instead, so the selection
+    /// scratch is dead weight there. --basinkv (Quest/Sphere) never ran it either.
+    bool qsa_select_scratch() const { return qsa_sel_cap_ > 0 && !basinkv_on(); }
 
     bool loop_on() const { return loop_n_pass_ > 1; }
     bool loop_needs_s_ref() const { return loop_on() && loop_cd_omega_ != 0.f && loop_cd_ref_first_; }

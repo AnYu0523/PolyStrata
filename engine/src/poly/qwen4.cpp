@@ -471,6 +471,11 @@ void Qwen4::load_layer(int il) {
     B.gdn = rec_layers_[(size_t) il];
     B.has_ple = has_ple_ && il == ple_layer_;
     B.idx_block = B.gdn ? 0 : compress_ratios_[(size_t) il];
+    // The MTP draft block is layer n_layer_, and the metadata gives it a compress_ratio of its own. Under BasinKV
+    // its blocks are selected by the pool, so the indexer would be an allocation nothing ever reads: keep it out
+    // of the QSA paths there. The dense path is left alone - there the indexer is how the block bounds its
+    // attention, and dropping it would make the draft layer attend over the whole context.
+    if (basinkv_on() && il == n_layer_) B.idx_block = 0;
 
     L.fixed = B.gdn || kv_ring() == 0;
 
@@ -1053,9 +1058,9 @@ void Qwen4::alloc_caches() {
 
     // Ensure score_ holds both dense attention scores and QSA split-K partial buffers (<= 16 rows).
     const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
-    const size_t qsa_chunks = (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
+    const size_t qsa_chunks = qsa_select_scratch() ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
     const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
-    const size_t qsa_score_min = (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
+    const size_t qsa_score_min = qsa_select_scratch() ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
@@ -1230,7 +1235,7 @@ void Qwen4::assign_scratch() {
     };
     const size_t idx_q_sz = (idx_dim_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
     const size_t idx_k_sz = (idx_dim_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n * (size_t) idx_dim_ : 0;
-    const size_t sel_sz = (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n * (size_t) qsa_sel_cap_ : 0;
+    const size_t sel_sz = qsa_select_scratch() ? n * (size_t) qsa_sel_cap_ : 0;
     const std::array<size_t, 12> attention = {
         2 * heads,                                                                  // qg_
         heads,                                                                      // q_
@@ -1243,7 +1248,7 @@ void Qwen4::assign_scratch() {
         idx_q_sz,                                                                   // idx_q_
         idx_k_sz,                                                                   // idx_kraw_
         sel_sz,                                                                     // qsa_sel_ids_
-        (qsa_sel_cap_ > 0 && (!basinkv_on() || basinkv_qsa_on())) ? n : 0                                 // qsa_sel_count_
+        qsa_select_scratch() ? n : 0                                                // qsa_sel_count_
     };
     const auto layout = poly_scratch::plan(recurrent, attention);
     const size_t ple_tmp_need = (has_ple_ && runs(ple_layer_))
@@ -2680,16 +2685,20 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
     const int32_t* axes = turns(pos, n, &first);
     const bool graph_cap = recording_ && !direct_;
     const long long* at = graph_cap ? at_ : nullptr;
+    // --basinkv-qsa: only layers that carry the indexer score their own blocks with it. The MTP draft block does
+    // not (load_layer clears its idx_block under BasinKV), so it keeps the Quest lookahead it had before this
+    // mode existed - submitting no scores at all would leave its pool with nothing to select on.
+    const bool qsa_sel = basinkv_qsa_on() && B.idx_block > 0;
     // --basinkv-qsa: the model's own indexer needs its q/k projections and its pooled block keys on every step,
     // exactly as in the dense path, so fold them into one mixed GEMM with the attention's q/k/v.
     bool kvp_done = false;
-    if (B.idx_block > 0 && basinkv_qsa_on()) {
+    if (qsa_sel) {
         const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
         float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
         kvp_done = lin_mixed(ws5, ys5, 5, n);
     }
     if (!kvp_done) lin(B.wq, xn_, qg_, n, xq_);
-    if (B.idx_block > 0 && basinkv_qsa_on()) {
+    if (qsa_sel) {
         // five-way GEMM refused (more rows than it takes): the indexer's two projections on their own, as the
         // dense path does them - idx_qraw_ has to be filled here or the score step reads uninitialised memory
         if (!kvp_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
@@ -2722,7 +2731,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
                        score_floats_, st_)))
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                    nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
-        if (basinkv_qsa_on()) basin_qsa_select(B, S, pos, 1);
+        if (qsa_sel) basin_qsa_select(B, S, pos, 1);
         else basinkv_->submit_lookahead_f32(S.basin_layer, q_, st_);
     } else if (pos + n <= res) {
         attn_store(B, S, pos, n, kvp_done);
@@ -2766,7 +2775,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
-        if (basinkv_qsa_on()) basin_qsa_select(B, S, pos, n);
+        if (qsa_sel) basin_qsa_select(B, S, pos, n);
         else basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_);
     } else {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
@@ -2775,7 +2784,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
         attn_basinkv_exact(S, pos, n, q_, att_);
         const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
         const int prime_cap = std::min(64, basinkv_->config().sparse_blocks);
-        if (basinkv_qsa_on()) basin_qsa_select(B, S, pos, n, prime_cap);
+        if (qsa_sel) basin_qsa_select(B, S, pos, n, prime_cap);
         else if (prime_cap > 0) basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
     }
 
