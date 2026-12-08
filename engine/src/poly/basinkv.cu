@@ -1552,7 +1552,8 @@ __global__ void flush_rotate_seal_kernel(
 
     // 3) Seal completed block into GPU index (BEFORE zeroing new_slot, since prev_slot == new_slot == W-1!)
     if constexpr (SPHERE) {
-        if (warp_id == 0 && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sphere_packed != nullptr && warp_id == 0 && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
             const int64_t src_base = static_cast<int64_t>(prev_slot) * slot_stride + head_off;
             const int64_t bidx = static_cast<int64_t>(h) * M + prev_blk;
             seal_sphere_block_warp<half, D_CONST>(
@@ -1718,12 +1719,13 @@ __global__ void prefill_seal_full_blocks_kernel(
     // 2) Seal GPU index for block `blk`
     const int64_t idx_blk = static_cast<int64_t>(h) * M + blk;
     if constexpr (SPHERE) {
-        if (warp_id == 0) {
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sphere_packed != nullptr && warp_id == 0) {
             seal_sphere_block_warp<float, D_CONST>(
                 k_in + in_blk_base, in_tok_stride, wht_signs, B, rope_dim,
                 sphere_packed + idx_blk * (D_CONST / 2), sphere_scale + idx_blk, sphere_radii + idx_blk * 2, lane);
         }
-    } else {
+    } else if (idx_k_min != nullptr) {
         // Compute exact per-dim min/max across B tokens into shared memory, then outward-round into INT8
         extern __shared__ float smem_mm[];
         float* s_min = smem_mm;
@@ -1740,10 +1742,8 @@ __global__ void prefill_seal_full_blocks_kernel(
             s_max[d] = mx;
         }
         __syncthreads();
-        // Externally scored layer (--basinkv-qsa trunk): no summary slot to seal.
-        if (idx_k_min != nullptr)
-            seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
-                                 idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
+                             idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
     }
 }
 
@@ -1795,12 +1795,13 @@ __global__ void seal_hot_slot_block_kernel(
 
     const int64_t idx_blk = static_cast<int64_t>(h) * M + blk;
     if constexpr (SPHERE) {
-        if (warp_id == 0) {
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sphere_packed != nullptr && warp_id == 0) {
             seal_sphere_block_warp<half, D_CONST>(
                 hot_k + src_base, tok_stride, wht_signs, B, rope_dim,
                 sphere_packed + idx_blk * (D_CONST / 2), sphere_scale + idx_blk, sphere_radii + idx_blk * 2, lane);
         }
-    } else {
+    } else if (idx_k_min != nullptr) {
         extern __shared__ float smem_mm[];
         float* s_min = smem_mm;
         float* s_max = smem_mm + D;
@@ -1816,10 +1817,8 @@ __global__ void seal_hot_slot_block_kernel(
             s_max[d] = mx;
         }
         __syncthreads();
-        // Externally scored layer (--basinkv-qsa trunk): no summary slot to seal.
-        if (idx_k_min != nullptr)
-            seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
-                                 idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
+                             idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
     }
 }
 
@@ -3828,6 +3827,8 @@ void BasinKvPool::read_sphere_index(int32_t layer, std::vector<uint8_t>& packed,
     impl_->validate_layer(layer);
     if (impl_->cfg.index_mode != BasinIndexMode::kSphereInt4)
         throw std::logic_error("BasinKV: read_sphere_index called in non-Sphere mode");
+    if (!impl_->layers[static_cast<size_t>(layer)].sphere_packed)
+        throw std::logic_error("BasinKV: read_sphere_index on a layer without a block summary index");
     ScopedDevice dev(impl_->cfg.device_id);
     cudaStream_t s = to_stream(stream);
     wait_layer_ready(layer, stream);
